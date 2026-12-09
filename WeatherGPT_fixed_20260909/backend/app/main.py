@@ -30,7 +30,8 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 ENV_FILE = BASE_DIR / ".env"
 
 load_dotenv(
-    dotenv_path=ENV_FILE
+    dotenv_path=ENV_FILE,
+    override=True,
 )
 
 
@@ -99,8 +100,38 @@ FORECAST_URL = (
 
 
 # ============================================================
-# GROQ CONFIGURATION
+# CHATBOT LLM CONFIGURATION (GEMINI / OPENROUTER / CUSTOM)
 # ============================================================
+
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()
+
+GEMINI_API_BASE = os.getenv(
+    "GEMINI_API_BASE",
+    "https://generativelanguage.googleapis.com/v1beta/models",
+)
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+GEMINI_MODEL = os.getenv(
+    "GEMINI_MODEL",
+    "gemini-3.5-flash-lite",
+)
+
+OPENROUTER_API_URL = os.getenv(
+    "OPENROUTER_API_URL",
+    "https://openrouter.ai/api/v1/chat/completions",
+)
+
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+
+OPENROUTER_MODEL = os.getenv(
+    "OPENROUTER_MODEL",
+    "openrouter/free",
+)
+
+LLM_API_URL = os.getenv("LLM_API_URL")
+LLM_API_KEY = os.getenv("LLM_API_KEY")
+LLM_MODEL = os.getenv("LLM_MODEL")
 
 GROQ_API_URL = (
     "https://api.groq.com/openai/v1/chat/completions"
@@ -2129,25 +2160,287 @@ def is_roman_hinglish(
 
 
 # ============================================================
-# GROQ CHAT
+# CHATBOT LLM HELPERS & PROMPT BUILDER
 # ============================================================
 
-async def ask_groq(
+def _provider_target(name: str) -> Optional[dict]:
+    """Return connection config for a named LLM provider, or None if unconfigured."""
+    if name == "gemini":
+        if not GEMINI_API_KEY:
+            return None
+        return {
+            "name": "gemini",
+            "kind": "gemini",
+            "url": f"{GEMINI_API_BASE.rstrip('/')}/{GEMINI_MODEL}:generateContent",
+            "api_key": GEMINI_API_KEY.strip(),
+            "model": GEMINI_MODEL,
+        }
+    if name == "openrouter":
+        if not OPENROUTER_API_KEY:
+            return None
+        return {
+            "name": "openrouter",
+            "kind": "openai",
+            "url": OPENROUTER_API_URL,
+            "api_key": OPENROUTER_API_KEY.strip(),
+            "model": OPENROUTER_MODEL,
+            "extra_headers": {"X-Title": "WeatherGPT"},
+            "extra_body": {"reasoning": {"effort": "minimal", "exclude": True}},
+            "token_key": "max_tokens",
+            "max_tokens": 2500,
+        }
+    if name == "ollama":
+        url = (LLM_API_URL or "http://localhost:11434/v1/chat/completions").strip()
+        model = (LLM_MODEL or "llama3.2").strip()
+        return {
+            "name": "ollama",
+            "kind": "openai",
+            "url": url,
+            "api_key": (LLM_API_KEY or "").strip() or None,
+            "model": model,
+            "token_key": "max_tokens",
+            "max_tokens": 1500,
+        }
+    if name == "custom":
+        if not (LLM_API_URL and LLM_MODEL):
+            return None
+        return {
+            "name": "custom",
+            "kind": "openai",
+            "url": LLM_API_URL.strip(),
+            "api_key": (LLM_API_KEY or "").strip() or None,
+            "model": LLM_MODEL.strip(),
+            "token_key": "max_tokens",
+            "max_tokens": 1500,
+        }
+    if name == "groq":
+        if not GROQ_API_KEY:
+            return None
+        return {
+            "name": "groq",
+            "kind": "openai",
+            "url": GROQ_API_URL,
+            "api_key": GROQ_API_KEY.strip(),
+            "model": GROQ_MODEL,
+            "token_key": "max_completion_tokens",
+            "max_tokens": 800,
+        }
+    return None
+
+
+def _get_llm_targets() -> list[dict]:
+    """Resolve ordered LLM provider targets based on LLM_PROVIDER and configured keys."""
+    provider = (LLM_PROVIDER or "auto").strip().lower()
+    if provider != "auto":
+        target = _provider_target(provider)
+        return [target] if target else []
+
+    candidates = []
+    for name in ("custom", "gemini", "openrouter"):
+        target = _provider_target(name)
+        if target:
+            candidates.append(target)
+    return candidates
+
+
+def _missing_provider_detail() -> str:
+    """Return an actionable configuration error when the selected LLM provider has no credentials."""
+    provider = (LLM_PROVIDER or "auto").strip().lower()
+    messages = {
+        "gemini": (
+            "GEMINI_API_KEY is not configured. "
+            "Add a free Google AI Studio GEMINI_API_KEY to .env."
+        ),
+        "openrouter": (
+            "OPENROUTER_API_KEY is not configured. "
+            "Add a free OpenRouter API key as OPENROUTER_API_KEY in .env."
+        ),
+        "custom": (
+            "LLM_API_URL and LLM_MODEL must both be set when LLM_PROVIDER=custom."
+        ),
+        "groq": (
+            "GROQ_API_KEY is not configured. Please add GROQ_API_KEY to .env."
+        ),
+    }
+    return messages.get(
+        provider,
+        (
+            "No free chatbot provider is configured. "
+            "Add GEMINI_API_KEY (recommended), OPENROUTER_API_KEY, "
+            "or LLM_API_URL and LLM_MODEL to .env."
+        ),
+    )
+
+
+def _build_llm_request(target: dict, system_prompt: str, user_content: str) -> tuple[str, dict, dict]:
+    """Build URL, headers, and JSON payload for either native Gemini or OpenAI-compatible chat APIs."""
+    if target["kind"] == "gemini":
+        headers = {
+            "x-goog-api-key": target["api_key"],
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "systemInstruction": {
+                "parts": [{"text": system_prompt}],
+            },
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 2048,
+                "responseMimeType": "text/plain",
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": user_content}],
+                }
+            ],
+        }
+        return target["url"], headers, payload
+
+    headers = {"Content-Type": "application/json"}
+    if target.get("api_key"):
+        headers["Authorization"] = f"Bearer {target['api_key']}"
+    headers.update(target.get("extra_headers") or {})
+
+    payload = {
+        "model": target["model"],
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": 0.1,
+        target.get("token_key", "max_tokens"): target.get("max_tokens", 800),
+    }
+    payload.update(target.get("extra_body") or {})
+    return target["url"], headers, payload
+
+
+def _extract_llm_reply(provider_kind: str, provider_name: str, data: dict) -> str:
+    """Extract plain assistant text from a native Gemini or OpenAI-compatible JSON response."""
+    if provider_kind == "gemini":
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise HTTPException(
+                status_code=502,
+                detail=f"{provider_name.title()} returned an empty response.",
+            )
+        parts = ((candidates[0].get("content") or {}).get("parts")) or []
+        texts = [
+            str(part["text"])
+            for part in parts
+            if isinstance(part, dict) and part.get("text") and not part.get("thought")
+        ]
+        reply = "".join(texts).strip()
+        if not reply:
+            raise HTTPException(
+                status_code=502,
+                detail=f"{provider_name.title()} returned no text response.",
+            )
+        return reply
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise HTTPException(
+            status_code=502,
+            detail=f"{provider_name.title()} returned an empty response.",
+        )
+
+    content = (choices[0].get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = "".join(
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict) and part.get("type") in (None, "text")
+        )
+
+    reply = str(content or "").strip()
+    if not reply:
+        raise HTTPException(
+            status_code=502,
+            detail=f"{provider_name.title()} returned no text response.",
+        )
+    return reply
+
+
+async def _call_llm_target(
+    target: dict,
+    system_prompt: str,
+    user_content: str,
+) -> tuple[Optional[str], bool, Optional[HTTPException]]:
+    """Call one LLM target, returning (reply, retryable, exception) for fallback handling."""
+    provider_name = target["name"]
+    label = provider_name.title()
+    url, headers, payload = _build_llm_request(target, system_prompt, user_content)
+
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(url, headers=headers, json=payload)
+
+            if response.status_code >= 400:
+                try:
+                    error_data = response.json()
+                except Exception:
+                    error_data = {"error": response.text}
+
+                if response.status_code in (401, 403):
+                    msg = (
+                        f"{label} API key is invalid or unauthorized. "
+                        f"Check your {provider_name.upper()} key in .env."
+                    )
+                    retryable = False
+                elif response.status_code == 429:
+                    msg = f"{label} free-tier rate limit reached. Please try again shortly."
+                    retryable = True
+                else:
+                    msg = f"{label} API request failed"
+                    retryable = response.status_code >= 500
+
+                return None, retryable, HTTPException(
+                    status_code=502,
+                    detail={
+                        "message": msg,
+                        "provider": provider_name,
+                        "provider_error": error_data,
+                    },
+                )
+
+            data = response.json()
+
+    except httpx.TimeoutException:
+        return None, True, HTTPException(
+            status_code=504,
+            detail=f"{label} API request timed out.",
+        )
+
+    except httpx.RequestError as error:
+        return None, True, HTTPException(
+            status_code=502,
+            detail=f"Unable to connect to {label} API: {error}",
+        )
+
+    except Exception as error:
+        return None, False, HTTPException(
+            status_code=502,
+            detail=f"Unexpected {label} error: {error}",
+        )
+
+    try:
+        return _extract_llm_reply(target["kind"], provider_name, data), False, None
+    except HTTPException as exc:
+        return None, True, exc
+
+
+async def _ask_chatbot_with_meta(
     user_message: str,
     weather: Optional[dict],
-    language: str = "auto"
-) -> str:
-
-    if not GROQ_API_KEY:
-
+    language: str = "auto",
+) -> tuple[str, dict]:
+    """Generate a weather-grounded reply and return (reply, provider_target)."""
+    targets = _get_llm_targets()
+    if not targets:
         raise HTTPException(
-
             status_code=500,
-
-            detail=(
-                "GROQ_API_KEY is not configured. "
-                "Please add GROQ_API_KEY to the .env file."
-            )
+            detail=_missing_provider_detail(),
         )
 
     if weather:
@@ -2573,174 +2866,59 @@ WEATHER DATA:
 """
 
     # ========================================================
-    # GROQ REQUEST
+    # CALL CONFIGURED LLM PROVIDER (WITH FALLBACK ON 429 / 5XX)
     # ========================================================
 
-    payload = {
+    last_error: Optional[HTTPException] = None
+    attempts = list(targets)
+    if len(attempts) == 1 and attempts[0]["name"] == "openrouter":
+        attempts.append(attempts[0])
 
-        "model":
-            GROQ_MODEL,
-
-        "messages": [
-
-            {
-                "role": "system",
-                "content": system_prompt,
-            },
-
-            {
-                "role": "user",
-                "content": user_content,
-            },
-
-        ],
-
-        "temperature":
-            0.1,
-
-        "max_completion_tokens":
-            800,
-
-    }
-
-    headers = {
-
-        "Authorization":
-            f"Bearer {GROQ_API_KEY}",
-
-        "Content-Type":
-            "application/json",
-
-    }
-
-    # ========================================================
-    # CALL GROQ
-    # ========================================================
-
-    try:
-
-        async with httpx.AsyncClient(
-            timeout=60
-        ) as client:
-
-            response = await client.post(
-
-                GROQ_API_URL,
-
-                headers=headers,
-
-                json=payload,
-
-            )
-
-            if response.status_code >= 400:
-
-                try:
-
-                    error_data = response.json()
-
-                except Exception:
-
-                    error_data = {
-                        "error":
-                            response.text
-                    }
-
-                raise HTTPException(
-
-                    status_code=502,
-
-                    detail={
-
-                        "message":
-                            "Groq API request failed",
-
-                        "groq_error":
-                            error_data,
-
-                    }
-                )
-
-            data = response.json()
-
-    except httpx.TimeoutException:
-
-        raise HTTPException(
-
-            status_code=504,
-
-            detail="Groq API request timed out."
+    for index, target in enumerate(attempts):
+        if index > 0 and target is attempts[0]:
+            await asyncio.sleep(1.0)
+        reply, retryable, error = await _call_llm_target(
+            target,
+            system_prompt,
+            user_content,
         )
+        if reply is not None:
+            return reply, target
+        last_error = error
+        if not retryable:
+            break
 
-    except httpx.RequestError as error:
-
-        raise HTTPException(
-
-            status_code=502,
-
-            detail=(
-                f"Unable to connect to Groq API: {error}"
-            )
-        )
-
-    except HTTPException:
-
-        raise
-
-    except Exception as error:
-
-        raise HTTPException(
-
-            status_code=502,
-
-            detail=(
-                f"Unexpected Groq error: {error}"
-            )
-        )
-
-    # ========================================================
-    # EXTRACT RESPONSE
-    # ========================================================
-
-    choices = data.get(
-        "choices",
-        []
+    raise last_error or HTTPException(
+        status_code=502,
+        detail="Chatbot provider failed to return a response.",
     )
 
-    if not choices:
 
-        raise HTTPException(
-
-            status_code=502,
-
-            detail=(
-                "Groq returned an empty response."
-            )
-        )
-
-    message_data = choices[0].get(
-        "message",
-        {}
+async def ask_chatbot(
+    user_message: str,
+    weather: Optional[dict],
+    language: str = "auto"
+) -> str:
+    """Generate a weather-grounded conversational reply using the configured free LLM provider."""
+    reply, _ = await _ask_chatbot_with_meta(
+        user_message=user_message,
+        weather=weather,
+        language=language,
     )
+    return reply
 
-    content = message_data.get(
-        "content"
+
+async def ask_groq(
+    user_message: str,
+    weather: Optional[dict],
+    language: str = "auto"
+) -> str:
+    """Backward-compatible alias for ask_chatbot."""
+    return await ask_chatbot(
+        user_message=user_message,
+        weather=weather,
+        language=language,
     )
-
-    if not content:
-
-        raise HTTPException(
-
-            status_code=502,
-
-            detail=(
-                "Groq returned no text response."
-            )
-        )
-
-    return str(
-        content
-    ).strip()
 
 
 # ============================================================
@@ -2749,6 +2927,8 @@ WEATHER DATA:
 
 @app.get("/api/health")
 async def health():
+    targets = _get_llm_targets()
+    primary = targets[0] if targets else None
 
     return {
 
@@ -2760,6 +2940,21 @@ async def health():
 
         "version":
             "3.3.0",
+
+        "llm_provider":
+            primary["name"] if primary else None,
+
+        "llm_configured":
+            bool(primary),
+
+        "llm_model":
+            primary["model"] if primary else None,
+
+        "gemini_configured":
+            bool(GEMINI_API_KEY),
+
+        "openrouter_configured":
+            bool(OPENROUTER_API_KEY),
 
         "groq_configured":
             bool(
@@ -2776,13 +2971,14 @@ async def health():
 
 
 # ============================================================
-# GROQ TEST
+# CHATBOT TEST
 # ============================================================
 
+@app.get("/api/chat-test")
 @app.get("/api/groq-test")
-async def groq_test():
-
-    if not GROQ_API_KEY:
+async def chat_test():
+    targets = _get_llm_targets()
+    if not targets:
 
         return {
 
@@ -2790,11 +2986,11 @@ async def groq_test():
                 False,
 
             "error":
-                "GROQ_API_KEY is not configured."
+                _missing_provider_detail(),
 
         }
 
-    reply = await ask_groq(
+    reply, used_target = await _ask_chatbot_with_meta(
 
         user_message=(
             "Hello bhai, WeatherGPT test kar raha hoon. "
@@ -2812,8 +3008,11 @@ async def groq_test():
         "success":
             True,
 
+        "provider":
+            used_target["name"],
+
         "model":
-            GROQ_MODEL,
+            used_target["model"],
 
         "reply":
             reply,
@@ -2951,10 +3150,10 @@ async def chat(
             weather = None
 
     # --------------------------------------------------------
-    # Ask Groq
+    # Ask configured chatbot provider
     # --------------------------------------------------------
 
-    reply = await ask_groq(
+    reply = await ask_chatbot(
 
         user_message=
             message,
