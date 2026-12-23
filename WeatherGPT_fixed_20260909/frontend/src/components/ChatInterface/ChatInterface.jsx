@@ -204,7 +204,7 @@ export default function ChatInterface({ onSend, language = "auto" }) {
 
           if (requestId !== voiceRequestRef.current) return;
 
-          const transcript = String(data.text || "").trim();
+          const transcript = String(data.transcript || data.text || "").trim();
           if (!transcript) throw new Error("I could not hear a clear question.");
 
           setInput(transcript);

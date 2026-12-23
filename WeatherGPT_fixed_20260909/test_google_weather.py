@@ -240,13 +240,13 @@ print(
 
 print(
     "Minimum temperature:",
-    get_temp(daytime, "degrees"),
+    tomorrow_data.get("minTemperature", {}).get("degrees"),
     "°C"
 )
 
 print(
     "Maximum temperature:",
-    get_temp(daytime, "degrees"),
+    tomorrow_data.get("maxTemperature", {}).get("degrees"),
     "°C"
 )
 

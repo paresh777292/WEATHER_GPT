@@ -3,6 +3,10 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
+    env_file:
+      - .env
+    environment:
+      - CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
     ports:
       - "8000:8000"
 

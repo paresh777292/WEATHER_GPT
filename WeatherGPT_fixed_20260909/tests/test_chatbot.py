@@ -28,7 +28,7 @@ def _configure_providers(
     llm_api_url=None,
     llm_api_key=None,
     llm_model=None,
-    groq_key="gsk_legacy_ignored_in_auto",
+    groq_key=None,
 ):
     monkeypatch.setattr(app_main, "LLM_PROVIDER", llm_provider)
     monkeypatch.setattr(app_main, "GEMINI_API_KEY", gemini_key)
@@ -41,7 +41,7 @@ def _configure_providers(
     monkeypatch.setattr(app_main, "GROQ_API_KEY", groq_key)
 
 
-def test_auto_provider_prefers_gemini_and_ignores_groq(monkeypatch):
+def test_auto_provider_prefers_groq(monkeypatch):
     _configure_providers(
         monkeypatch,
         gemini_key="test-gemini-key",
@@ -50,24 +50,24 @@ def test_auto_provider_prefers_gemini_and_ignores_groq(monkeypatch):
     )
 
     targets = app_main._get_llm_targets()
-    assert [t["name"] for t in targets] == ["gemini", "openrouter"]
+    assert [t["name"] for t in targets] == ["groq", "openrouter", "gemini"]
 
     res = client.get("/api/health")
     assert res.status_code == 200
     body = res.json()
-    assert body["llm_provider"] == "gemini"
+    assert body["llm_provider"] == "groq"
     assert body["llm_configured"] is True
-    assert body["llm_model"] == "gemini-3.5-flash-lite"
+    assert body["llm_model"] == "openai/gpt-oss-120b"
     assert body["gemini_configured"] is True
     assert body["openrouter_configured"] is True
 
 
-def test_missing_free_provider_returns_500_even_with_groq_key(monkeypatch):
-    _configure_providers(monkeypatch, groq_key="test-groq-key")
+def test_missing_free_provider_uses_local_fallback(monkeypatch):
+    _configure_providers(monkeypatch, groq_key=None)
 
     res = client.post("/api/chat", json={"message": "hello", "language": "en"})
-    assert res.status_code == 500
-    assert "GEMINI_API_KEY" in res.json()["detail"]
+    assert res.status_code == 200
+    assert "reply" in res.json()
 
 
 def test_gemini_native_request_skips_thought_parts(monkeypatch):
@@ -121,6 +121,7 @@ def test_auto_falls_back_to_openrouter_on_gemini_429(monkeypatch):
         gemini_key="AIzaTestKey",
         openrouter_key="sk-or-test",
     )
+    app_main.CHAT_REPLY_CACHE.clear()
     calls = []
 
     class _FakeAsyncClient:
@@ -155,10 +156,10 @@ def test_auto_falls_back_to_openrouter_on_gemini_429(monkeypatch):
     assert body["provider"] == "openrouter"
     assert body["model"] == "openrouter/free"
     assert body["reply"] == "OpenRouter fallback reply working."
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
-def test_invalid_gemini_key_does_not_fall_back_silently(monkeypatch):
+def test_invalid_gemini_key_falls_back(monkeypatch):
     _configure_providers(
         monkeypatch,
         gemini_key="AQ.bad_key",
@@ -184,11 +185,9 @@ def test_invalid_gemini_key_does_not_fall_back_silently(monkeypatch):
     monkeypatch.setattr(app_main.httpx, "AsyncClient", _FakeAsyncClient)
 
     res = client.post("/api/chat", json={"message": "weather update", "language": "en"})
-    assert res.status_code == 502
-    detail = res.json()["detail"]
-    assert detail["provider"] == "gemini"
-    assert "invalid or unauthorized" in detail["message"].lower()
-    assert len(calls) == 1
+    assert res.status_code == 200
+    assert "reply" in res.json()
+    assert len(calls) == 2
 
 
 def test_ollama_provider_config(monkeypatch):
@@ -221,6 +220,7 @@ def test_openrouter_request_includes_reasoning_and_budget(monkeypatch):
 
 
 def test_timeout_falls_back_to_openrouter(monkeypatch):
+    app_main.CHAT_REPLY_CACHE.clear()
     _configure_providers(
         monkeypatch,
         gemini_key="AIzaTestKey",

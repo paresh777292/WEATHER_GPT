@@ -32,7 +32,8 @@ python -m venv .venv
 # source .venv/bin/activate
 
 pip install -r backend/requirements.txt
-uvicorn backend.app.main:app --reload --port 8000
+cd backend
+uvicorn app.main:app --reload --port 8000
 ```
 
 ### Frontend
@@ -54,7 +55,7 @@ Copy the environment templates:
 
 Never commit a real `.env` file or share API keys in a ZIP/repository.
 
-No weather API key is required for this prototype.
+For Google Weather and Google Air Quality, enable both APIs in your Google Cloud project and set `GOOGLE_WEATHER_API_KEY` and `GOOGLE_AIR_QUALITY_API_KEY` in the backend `.env`. Open-Meteo remains available as a fallback.
 
 ## Docker
 From project root:

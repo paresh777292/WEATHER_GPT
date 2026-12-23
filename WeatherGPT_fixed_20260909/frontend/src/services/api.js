@@ -1,4 +1,9 @@
-const API_BASE = "https://weather-gpt-9j3w.onrender.com/api";
+const HOSTNAME = typeof window !== "undefined" ? window.location.hostname : "localhost";
+const DEFAULT_API_BASE = HOSTNAME === "localhost" || HOSTNAME === "127.0.0.1"
+  ? "http://localhost:8000/api"
+  : `${window.location.origin}/api`;
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE).replace(/\/+$/, "");
+const API_BASE = RAW_API_BASE.endsWith("/api") ? RAW_API_BASE : `${RAW_API_BASE}/api`;
 
 async function request(path, options = {}) {
   const response = await fetch(`${API_BASE}${path}`, {

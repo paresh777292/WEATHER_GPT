@@ -55,12 +55,24 @@ def load_city_weather(city: str) -> pd.DataFrame:
 
     df = pd.read_csv(file_path)
 
-    # Convert date column
-    df["time"] = pd.to_datetime(
-        df["time"],
-        dayfirst=True,
-        errors="coerce"
-    )
+    # Parse ISO dates (YYYY-MM-DD) separately from day-first dates (DD-MM-YYYY)
+    # so ISO datasets (e.g. Bhubaneswar, Rourkela) are not dropped or swapped.
+    raw_dates = df["time"].astype(str).str.strip()
+    iso_mask = raw_dates.str.match(r"^\d{4}-\d{2}-\d{2}")
+    parsed = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+    if iso_mask.any():
+        parsed.loc[iso_mask] = pd.to_datetime(
+            raw_dates.loc[iso_mask],
+            format="ISO8601",
+            errors="coerce",
+        )
+    if (~iso_mask).any():
+        parsed.loc[~iso_mask] = pd.to_datetime(
+            raw_dates.loc[~iso_mask],
+            dayfirst=True,
+            errors="coerce",
+        )
+    df["time"] = parsed
 
     # Remove rows where date is invalid
     df = df.dropna(subset=["time"])
